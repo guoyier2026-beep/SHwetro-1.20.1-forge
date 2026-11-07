@@ -12,6 +12,98 @@ All copyrights, trademarks, and other rights remain with their respective owners
 
 ---
 
+## 本分支的改动：与 TianjinMetro 共存（`compat/tianjin-metro`）
+
+> 本节由 `ChihayaAnonQWQ` 的 fork 添加，**只改了一个 Mixin 配置项**，不含任何其它的代码改动。
+
+### 现象
+
+同时安装本模组与 [TianjinMetro - MTR3 Adapted Edition](https://gitee.com/lingxii/tianjin-metro-mtr3-adapted-edition)
+（`TianjinMetro-forge-1.20.1-1.0.2.jar`，modId `tjmetro`）时，游戏**在模组加载阶段直接崩溃**：
+
+```
+java.lang.Exception: Mod Loading has failed
+
+Caused by 0: org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError:
+              An unexpected critical error was encountered
+Caused by 1: org.spongepowered.asm.mixin.throwables.MixinApplyError:
+              Mixin [shmetro.mixins.json:MTRSignMixin from mod (unknown)]
+              from phase [DEFAULT] in config [shmetro.mixins.json] FAILED during APPLY
+
+InvalidInjectionException: @At("INVOKE") on mtr/render/RenderRailwaySign::injectRenderingShanghaiSpecificSign
+  with priority 1000 cannot inject into
+  mtr/render/RenderRailwaySign::drawSign(...)
+  merged by ziyue.tjmetro.mixin.RenderRailwaySignMixin with priority 1000
+
+Failure message: Yomi's Minecraft Transit Railway (mtr) encountered an error
+                 during the sided_setup event phase
+```
+
+### 原因
+
+两个模组抢的是 MTR 的同一个渲染方法 `mtr.render.RenderRailwaySign#drawSign`：
+
+| 模组 | 手法 | 说明 |
+| --- | --- | --- |
+| **TianjinMetro** (`ziyue.tjmetro.mixin.RenderRailwaySignMixin`) | `@Overwrite` | 把 MTR 的 `drawSign` **整个方法体替换掉** |
+| **本模组** (`com.xhg78999.shmetro.mixin.MTRSignMixin`) | `@Inject` | 往 `drawSign` 里的 `DrawTexture#drawTexture` 调用点插代码，并且带一个 `@Slice`：`from = ClientCache#requestStationIdToPlatforms`，`to = IDrawing#drawStringWithFont` |
+
+`drawSign` 被 TianjinMetro 整体替换后，原方法里的两个 slice 锚点
+（`ClientCache.requestStationIdToPlatforms` 与 `IDrawing.drawStringWithFont`）**在新方法体里都不存在**，
+所以本模组的注入点永远解析不到 → `InvalidInjectionException` → MTR 在 `sided_setup` 阶段失败 → 游戏崩溃。
+
+> 补充：Mixin 0.8.5 的 `MixinConfig` 中 `priority` / `mixinPriority` 是 `transient` 字段，
+> 在 `*.mixins.json` 里写 `"priority": 2000` **不会被读取**（日志里仍然报 1000），
+> 所以「调整优先级让本模组先注入」这条路走不通；即便先注入成功，
+> 随后的 `@Overwrite` 也会把注入结果整体覆盖掉。
+
+### 修复方式
+
+在 `src/main/resources/shmetro.mixins.json` 的 `client` 列表中**移除 `MTRSignMixin`**：
+
+```diff
+   "client": [
+-    "DynamicRefreshMixin",
+-    "MTRSignMixin"
++    "DynamicRefreshMixin"
+   ],
+```
+
+- 只影响 `MTRSignMixin` 这一个注入器；`DynamicRefreshMixin` 以及模组其余全部内容（方块、物品、网络包、
+  渲染器）**保持原样**，jar 内其余 700 余个条目字节未改动。
+- 目标模组（`mtr`）不是本模组的依赖项，被跳过的 Mixin 不会导致任何后续报错。
+
+### 代价与还原
+
+- **代价**：上海地铁专属的站牌牌面渲染（`injectRenderingShanghaiSpecificSign`）不再生效；
+  与 TianjinMetro 同时安装时，站牌由 TianjinMetro 的覆盖式实现接管。
+- **还原**：若不装 TianjinMetro，想要上海牌面渲染，把 `MTRSignMixin` 加回 `client` 列表重新构建即可
+  （本仓库 `main` 分支即原始未修改版本）。
+
+### 验证
+
+在整合包（Forge 1.20.1-47.4.15 + Sinytra Connector + 189 个模组）中实测：
+
+| 检查项 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `MTRSignMixin ... cannot inject into` | 有（崩溃） | **0 条** |
+| `Failed to complete lifecycle event SIDED_SETUP` | 有 | **0 条** |
+| 启动结果 | 模组加载阶段崩溃 | **正常进入主菜单**（`Sound engine started`）|
+
+### English summary
+
+Installing this mod together with **TianjinMetro (modId `tjmetro`)** crashes the game during mod
+loading. Both mods target `mtr.render.RenderRailwaySign#drawSign`: TianjinMetro `@Overwrite`s the
+whole method, while this mod `@Inject`s at a `DrawTexture#drawTexture` call site guarded by a
+`@Slice` whose anchors no longer exist in the overwritten body, so the injection can never resolve.
+
+This branch simply drops the `MTRSignMixin` entry from the `client` list of
+`shmetro.mixins.json`; nothing else is touched. Shanghai-specific sign rendering is the only
+casualty, and TianjinMetro's own sign renderer takes over. Re-add the entry (see `main`) if you do
+not use TianjinMetro.
+
+---
+
 ## About This Project
 
 This repository contains a Minecraft 1.20.1 compatibility port of the Shwetro mod.
@@ -79,6 +171,10 @@ The source code provided in this repository corresponds to this compatibility po
 Modifications introduced by this project are maintained through version control history.
 
 This repository is provided in good faith for transparency, preservation, and compatibility purposes.
+
+For the `compat/tianjin-metro` branch the complete corresponding source is provided as
+`shmetro-1.20.1-tjcompat-src.zip` (and in `main` as `shmetro-1.20.1-src.zip`).
+It differs from the upstream sources only in `src/main/resources/shmetro.mixins.json`.
 
 ---
 
